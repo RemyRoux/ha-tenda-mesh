@@ -20,17 +20,21 @@ import aiohttp
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from .const import AES_IV
+from .const import AES_IV, MIN_LOGIN_ATTEMPTS_LEFT
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class TendaAuthError(Exception):
-    """Wrong password or account locked."""
+    """The mesh refused the password, or too few login attempts are left to risk one."""
 
 
 class TendaConnectionError(Exception):
     """The mesh could not be reached or answered something unexpected."""
+
+
+class TendaLockedError(TendaConnectionError):
+    """The admin account is temporarily locked; retry later without logging in."""
 
 
 @dataclass
@@ -79,22 +83,37 @@ def _to_int(value: Any) -> int | None:
 
 
 class TendaMeshApi:
-    """Talks to the controller node of a Tenda mesh."""
+    """Talks to the controller node of a Tenda mesh.
 
-    def __init__(self, session: aiohttp.ClientSession, host: str, password: str) -> None:
-        self._session = session
+    Owns its aiohttp session (the mesh is reached by IP, which needs an unsafe
+    cookie jar), so call close() when done.
+    """
+
+    def __init__(self, host: str, password: str) -> None:
+        self._session = aiohttp.ClientSession(cookie_jar=aiohttp.CookieJar(unsafe=True))
         self._host = host.strip().rstrip("/")
         if not self._host.startswith("http"):
             self._host = f"http://{self._host}"
         self._password = password
         self._sign: str | None = None
         self._stok: str | None = None
+        self._auth_refused = False
+
+    async def close(self) -> None:
+        """Close the HTTP session."""
+        if not self._session.closed:
+            await self._session.close()
 
     # -- crypto -----------------------------------------------------------
     def _decrypt(self, data: str) -> Any:
         if not self._sign:
             raise TendaConnectionError("No session key")
         key = self._sign.encode()
+        if len(key) not in (16, 24, 32):
+            raise TendaConnectionError(
+                f"Session key has an unexpected length ({len(key)} bytes); "
+                "this firmware may encrypt differently"
+            )
         cipher = Cipher(algorithms.AES(key), modes.CBC(AES_IV))
         decryptor = cipher.decryptor()
         padded = decryptor.update(base64.b64decode(data)) + decryptor.finalize()
@@ -103,8 +122,42 @@ class TendaMeshApi:
         return json.loads(plain.decode("utf-8", errors="replace"))
 
     # -- session ----------------------------------------------------------
+    async def _check_login_allowed(self) -> None:
+        """Ask the mesh (no login needed) whether a login attempt is safe.
+
+        The web UI reads /goform/loginInfo before logging in. If the account
+        is locked, or so few attempts are left that a failure could lock it,
+        do not try.
+        """
+        try:
+            async with self._session.get(
+                f"{self._host}/goform/loginInfo",
+                timeout=aiohttp.ClientTimeout(total=10),
+                allow_redirects=False,
+            ) as resp:
+                text = await resp.text()
+            info = (json.loads(text) or {}).get("loginInfo") or {}
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise TendaConnectionError(f"Cannot reach {self._host}: {err}") from err
+        except (json.JSONDecodeError, AttributeError):
+            _LOGGER.debug("loginInfo not readable on this firmware; skipping the lockout check")
+            return
+        if info.get("isLocked") in (True, 1, "1", "true"):
+            raise TendaLockedError(
+                f"Admin account locked by the mesh for {info.get('time', '?')} s"
+            )
+        left = _to_int(info.get("leftTimes"))
+        if left is not None and 0 <= left < MIN_LOGIN_ATTEMPTS_LEFT:
+            raise TendaAuthError(
+                f"Only {left} login attempt(s) left before the mesh locks the account; "
+                "not trying. Check the password."
+            )
+
     async def login(self) -> None:
         """Log in and keep the sign/stok for later calls."""
+        if self._auth_refused:
+            raise TendaAuthError("Password was refused earlier; waiting for a new one")
+        await self._check_login_allowed()
         body = {"userName": "admin", "password": _md5_upper(self._password)}
         try:
             async with self._session.post(
@@ -125,7 +178,9 @@ class TendaMeshApi:
 
         code = _to_int(answer.get("errCode"))
         if code != 0:
-            # 1 = wrong password, 2/4/5 = locked or initial setup in the web UI
+            # 1 = wrong password; 2/4/5 = locked or first-run setup pending in the web UI.
+            # Never retry automatically: each failure counts towards the lockout.
+            self._auth_refused = True
             raise TendaAuthError(f"Login refused (errCode {answer.get('errCode')})")
         self._sign = answer.get("sign") or None
         self._stok = answer.get("stok") or None

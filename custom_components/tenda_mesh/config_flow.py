@@ -18,10 +18,26 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from . import make_api
-from .api import TendaAuthError, TendaConnectionError
-from .const import CONF_TRACKED, DEFAULT_HOST, DOMAIN
+from .api import MeshData, TendaAuthError, TendaConnectionError, TendaLockedError
+from .const import CONF_TRACKED, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
+
+
+async def _validate(host: str, password: str) -> tuple[MeshData | None, str | None]:
+    """Try the credentials once; always close the test connection."""
+    api = make_api(host, password)
+    try:
+        return await api.fetch(), None
+    except TendaAuthError:
+        return None, "invalid_auth"
+    except TendaLockedError:
+        return None, "locked"
+    except TendaConnectionError as err:
+        _LOGGER.warning("Tenda Mesh: %s", err)
+        return None, "cannot_connect"
+    finally:
+        await api.close()
 
 
 class TendaMeshConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -35,15 +51,11 @@ class TendaMeshConfigFlow(ConfigFlow, domain=DOMAIN):
             host = user_input[CONF_HOST].strip()
             await self.async_set_unique_id(host)
             self._abort_if_unique_id_configured()
-            api = make_api(self.hass, host, user_input[CONF_PASSWORD])
-            try:
-                data = await api.fetch()
-            except TendaAuthError:
-                errors["base"] = "invalid_auth"
-            except TendaConnectionError as err:
-                _LOGGER.warning("Tenda Mesh setup failed: %s", err)
-                errors["base"] = "cannot_connect"
+            data, error = await _validate(host, user_input[CONF_PASSWORD])
+            if error:
+                errors["base"] = error
             else:
+                assert data is not None
                 return self.async_create_entry(
                     title=f"Tenda Mesh ({len(data.nodes)} nodes)",
                     data={CONF_HOST: host, CONF_PASSWORD: user_input[CONF_PASSWORD]},
@@ -51,7 +63,7 @@ class TendaMeshConfigFlow(ConfigFlow, domain=DOMAIN):
                 )
         schema = vol.Schema(
             {
-                vol.Required(CONF_HOST, default=DEFAULT_HOST): str,
+                vol.Required(CONF_HOST): str,
                 vol.Required(CONF_PASSWORD): selector.TextSelector(
                     selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
                 ),
@@ -68,13 +80,9 @@ class TendaMeshConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
         entry = self._get_reauth_entry()
         if user_input is not None:
-            api = make_api(self.hass, entry.data[CONF_HOST], user_input[CONF_PASSWORD])
-            try:
-                await api.fetch()
-            except TendaAuthError:
-                errors["base"] = "invalid_auth"
-            except TendaConnectionError:
-                errors["base"] = "cannot_connect"
+            _, error = await _validate(entry.data[CONF_HOST], user_input[CONF_PASSWORD])
+            if error:
+                errors["base"] = error
             else:
                 return self.async_update_reload_and_abort(
                     entry, data_updates={CONF_PASSWORD: user_input[CONF_PASSWORD]}
