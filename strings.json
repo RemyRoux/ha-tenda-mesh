@@ -1,0 +1,41 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Tenda Mesh",
+        "description": "Address of the mesh controller node (the IP of its web page) and its admin password.",
+        "data": {
+          "host": "Controller address",
+          "password": "Admin password"
+        }
+      },
+      "reauth_confirm": {
+        "title": "Tenda Mesh",
+        "description": "The mesh refused the saved password. Enter it again.",
+        "data": {
+          "password": "Admin password"
+        }
+      }
+    },
+    "error": {
+      "invalid_auth": "The mesh refused the password, or so few login attempts are left that trying could lock the account. Check the password in the mesh's own web page first.",
+      "cannot_connect": "Could not reach the mesh controller or read its data.",
+      "locked": "The mesh has temporarily locked its admin account after failed logins. Wait for it to unlock, then try again."
+    },
+    "abort": {
+      "already_configured": "This mesh is already set up.",
+      "reauth_successful": "Password updated."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Tracked clients",
+        "description": "Each client you pick gets a sensor showing which mesh node it is connected to.",
+        "data": {
+          "tracked_clients": "Clients"
+        }
+      }
+    }
+  }
+}
