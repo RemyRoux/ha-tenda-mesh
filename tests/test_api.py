@@ -70,3 +70,27 @@ async def test_unreachable():
             await api.fetch()
     finally:
         await api.close()
+
+
+async def test_reuses_session_already_open_for_this_address():
+    fake = Fake(); srv, host = await start(fake)
+    first = TendaMeshApi(host, PASSWORD)
+    second = TendaMeshApi(host, PASSWORD)
+    try:
+        await first.fetch()            # e.g. the setup form logs in
+        assert fake.logins == 1 and fake.session_open
+        d = await second.fetch()       # the integration starts: login would redirect
+        assert d.clients and fake.logins == 1 and fake.failed_logins == 0
+    finally:
+        await first.close(); await second.close(); await srv.close()
+
+async def test_redirected_login_without_session_is_a_clear_error():
+    fake = Fake(); srv, host = await start(fake)
+    fake.session_open = True; fake.stok = None   # mesh busy, nothing to reuse
+    api = TendaMeshApi(host, PASSWORD)
+    try:
+        with pytest.raises(TendaConnectionError):
+            await api.fetch()
+        assert fake.failed_logins == 0
+    finally:
+        await api.close(); await srv.close()
