@@ -153,10 +153,38 @@ class TendaMeshApi:
                 "not trying. Check the password."
             )
 
-    async def login(self) -> None:
-        """Log in and keep the sign/stok for later calls."""
+    async def _adopt_session(self) -> bool:
+        """Reuse the session the mesh already holds for this address.
+
+        Once an address is logged in, the mesh redirects further logins from it
+        and its own web page reads the session keys from /goform/stokCfg instead.
+        Do the same. Returns False when there is no session to reuse.
+        """
+        try:
+            async with self._session.get(
+                f"{self._host}/goform/stokCfg?rand={random.random()}",
+                timeout=aiohttp.ClientTimeout(total=10),
+                allow_redirects=False,
+            ) as resp:
+                text = await resp.text()
+            cfg = (json.loads(text) or {}).get("stokCfg") or {}
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise TendaConnectionError(f"Cannot reach {self._host}: {err}") from err
+        except (json.JSONDecodeError, AttributeError):
+            return False
+        sign, stok = cfg.get("sign") or None, cfg.get("stok") or None
+        if not sign or not stok:
+            return False
+        self._sign, self._stok = sign, stok
+        _LOGGER.debug("Reusing the mesh's existing session")
+        return True
+
+    async def login(self, adopt: bool = True) -> None:
+        """Get a session: reuse the mesh's existing one, else log in."""
         if self._auth_refused:
             raise TendaAuthError("Password was refused earlier; waiting for a new one")
+        if adopt and await self._adopt_session():
+            return
         await self._check_login_allowed()
         body = {"userName": "admin", "password": _md5_upper(self._password)}
         try:
@@ -174,7 +202,15 @@ class TendaMeshApi:
         try:
             answer = json.loads(text)
         except json.JSONDecodeError as err:
-            raise TendaConnectionError(f"Unexpected login answer: {text[:120]}") from err
+            # A redirect here means this address is already logged in.
+            if await self._adopt_session():
+                return
+            raise TendaConnectionError(
+                "The mesh redirected the login and offered no session to reuse "
+                "(is someone signed in to its web page?)"
+            ) from err
+        if not isinstance(answer, dict):
+            raise TendaConnectionError(f"Unexpected login answer: {text[:120]}")
 
         code = _to_int(answer.get("errCode"))
         if code != 0:
@@ -191,7 +227,8 @@ class TendaMeshApi:
         """Read modules, logging in again once if the session expired."""
         for attempt in range(2):
             if not self._stok:
-                await self.login()
+                # Second time round, the reused session did not work: log in afresh.
+                await self.login(adopt=attempt == 0)
             url = (
                 f"{self._host}/;stok={self._stok}/goform/getModules"
                 f"?rand={random.random()}&modules={','.join(modules)}"
